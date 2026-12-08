@@ -5,32 +5,24 @@
    internet, so the traffic between the phone and the server does not leave
    the machine of the user.
 
-   The cleartext is therefore allowed for those networks only, and every
-   other destination has to speak HTTPS. The server of the stack speaks
-   HTTP today, and a cleartext connection to a host in the internet would
-   carry the health data of the user over a network that everybody can
-   read.
+   The server of the stack speaks HTTP today, so the cleartext has to be
+   allowed. It is allowed for every address, because the address of the
+   server is not known in advance: the user types it in, and it is the
+   address of a host in his own network.
 
-   The private ranges are the ones that are not routed over the internet:
-   10.0.0.0/8, 172.16.0.0/12 and 192.168.0.0/16 for the local networks,
-   and 100.64.0.0/10 for the tailnet.
+   The address is not a domain but an IP, and the rules of Android know a
+   domain and not a network. A rule for a network would have to name every
+   address of it, and the address of the server changes when it does.
+
+   The connection is therefore not encrypted on the way to the server. That
+   is a property of the setup and not of the app: a stack behind a proxy
+   that speaks TLS does not need it, and the app speaks HTTPS with every
+   server that offers it.
 -->
 <network-security-config>
-    <base-config cleartextTrafficPermitted="false">
+    <base-config cleartextTrafficPermitted="true">
         <trust-anchors>
             <certificates src="system" />
         </trust-anchors>
     </base-config>
-
-    <domain-config cleartextTrafficPermitted="true">
-        <!-- The local networks of the user. -->
-        <domain includeSubdomains="true">10.0.0.0</domain>
-        <domain includeSubdomains="true">172.16.0.0</domain>
-        <domain includeSubdomains="true">192.168.0.0</domain>
-        <!-- The tailnet of the user. -->
-        <domain includeSubdomains="true">100.64.0.0</domain>
-        <!-- The loopback, for a server on the phone itself. -->
-        <domain includeSubdomains="true">127.0.0.1</domain>
-        <domain includeSubdomains="true">localhost</domain>
-    </domain-config>
 </network-security-config>
