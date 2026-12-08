@@ -9,6 +9,7 @@ import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.PeriodicWorkRequest
 import androidx.work.PeriodicWorkRequestBuilder
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import kotlinx.coroutines.guava.await
 import dev.grubfx.healthconnect.DataExporterScheduleWorker
@@ -41,7 +42,13 @@ class ExporterBackgroundWorkViewModel(application: Application) : AndroidViewMod
             "ExporterBackgroundWorkViewModel",
             "Time until next work: ${workQuery.firstOrNull()?.nextScheduleTimeMillis}"
         )
-        return workQuery.size > 0
+        // The list of the work holds every job that ever ran under the name,
+        // also the ones that were cancelled or that failed. The switch is
+        // only on when a job is still waiting or is running, so the list
+        // alone says nothing about it.
+        return workQuery.any {
+            it.state == WorkInfo.State.ENQUEUED || it.state == WorkInfo.State.RUNNING
+        }
     }
 
     fun scheduleWork() {

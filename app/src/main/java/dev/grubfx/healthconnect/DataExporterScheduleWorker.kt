@@ -21,6 +21,8 @@ import dev.grubfx.healthconnect.queue.PayloadQueue
 import dev.grubfx.healthconnect.queue.QueuePolicy
 import io.ktor.client.HttpClient
 import io.ktor.client.engine.android.Android
+import io.ktor.client.plugins.HttpTimeout
+import io.ktor.client.request.header
 import io.ktor.client.request.post
 import io.ktor.client.request.setBody
 import io.ktor.http.ContentType
@@ -35,9 +37,28 @@ import java.time.LocalDate
 import java.time.ZoneId
 import java.time.ZoneOffset
 
-val httpClient = HttpClient(Android)
+// The client waits for an answer of the server. Without a timeout a server
+// that accepts the connection and never answers holds the export forever,
+// and the worker of the background is killed by the system without a
+// message. The timeout is longer than a normal export needs, so a slow
+// server does not fail the export.
+val httpClient = HttpClient(Android) {
+    install(HttpTimeout) {
+        requestTimeoutMillis = 120_000
+        connectTimeoutMillis = 30_000
+        socketTimeoutMillis = 120_000
+    }
+}
 
 val LAST_SYNC_TIMESTAMP = longPreferencesKey("last_sync_timestamp")
+
+/**
+ * The header the key of the server is sent in.
+ *
+ * The server reads the same header, see the guard of the endpoint of the
+ * export.
+ */
+const val API_KEY_HEADER = "x-api-key"
 
 // a set of all readable permissions
 //
@@ -144,6 +165,7 @@ class DataExporterScheduleWorker(
 
         val prefs = applicationContext.dataStore.data.first()
         val exportDestination = prefs[EXPORT_DESTINATION_URI]
+        val apiKey = prefs[API_KEY] ?: ""
 
         if (exportDestination.isNullOrBlank()) {
             Log.d("DataExporterWorker", "Export destination not set")
@@ -159,6 +181,28 @@ class DataExporterScheduleWorker(
 
         notificationManager.notify(1, foregroundNotification)
 
+        // The notification of the running export is removed in every case.
+        // It is a notification that cannot be swiped away, so a path that
+        // returns without removing it leaves it on the screen of the user
+        // until the app is started by hand.
+        try {
+            return runExport(prefs, exportDestination, prefs[API_KEY] ?: "")
+        } finally {
+            notificationManager.cancel(1)
+        }
+    }
+
+    /**
+     * Reads the days that are not at the server yet and sends them.
+     *
+     * The notification of the running export is removed by the caller, so
+     * the paths that return early do not have to do it themselves.
+     */
+    private suspend fun runExport(
+        prefs: androidx.datastore.preferences.core.Preferences,
+        exportDestination: String,
+        apiKey: String,
+    ): Result {
         val now = System.currentTimeMillis()
         // The last successful sync is the anchor for the history. Every day
         // from that one until today is read, so a day that was missed while
@@ -186,7 +230,7 @@ class DataExporterScheduleWorker(
         // built for. Sending them before the new days keeps the order of
         // the dates, which matters because the server upserts the summary
         // per date.
-        val flushResult = flushQueue(queue, url)
+        val flushResult = flushQueue(queue, url, apiKey)
         if (flushResult != null) {
             return flushResult
         }
@@ -284,12 +328,21 @@ class DataExporterScheduleWorker(
             }
 
             val payload = buildPayload(day, now, changes, rawSource)
-            Log.d("DataExporterWorker", "Data for $day: $payload")
+            // The payload is not written to the log. It holds the health
+            // data of the user, and the log of an app is readable by
+            // everything that has the permission to read it, including the
+            // tools that collect them.
+            Log.d("DataExporterWorker", "The payload for $day is built.")
 
             try {
                 Log.d("DataExporterWorker", "Exporting data to $url")
                 val response = httpClient.post(url) {
                     contentType(ContentType.Application.Json)
+                    // The server checks the key of the request. Without it
+                    // the request is refused with a 401.
+                    if (apiKey.isNotBlank()) {
+                        header(API_KEY_HEADER, apiKey)
+                    }
                     setBody(payload)
                 }
 
@@ -299,13 +352,28 @@ class DataExporterScheduleWorker(
                 if (!response.status.isSuccess()) {
                     Log.e("DataExporterWorker", "Export rejected with ${response.status}")
                     // The payload is kept, so the day is not lost when the
-                    // server comes back. A retry with the same payload would
-                    // fail in the same way, so the day waits for a later run.
+                    // server comes back.
                     queue.enqueue(day.toString(), payload, now)
                     notificationManager.cancel(1)
                     notificationManager.notify(1, createExceptionNotification(
                         IllegalStateException("Server rejected the payload: ${response.status}")))
-                    return Result.failure()
+                    // A status of 5xx is a problem of the server, not of the
+                    // payload: the server is busy, overloaded or in the
+                    // middle of something else. The same payload would be
+                    // accepted later, so the run is retried with the backoff
+                    // that WorkManager applies.
+                    //
+                    // A status of 4xx is a problem of the payload. The same
+                    // payload would be rejected again, so the run fails and
+                    // the day waits for a later run, until the payload is
+                    // dropped from the queue by hand.
+                    return if (response.status.value >= 500) {
+                        Log.e("DataExporterWorker", "The server failed, the export is retried.")
+                        Result.retry()
+                    } else {
+                        Log.e("DataExporterWorker", "The payload was rejected, the export is not retried.")
+                        Result.failure()
+                    }
                 }
 
                 // The server holds the day now, so the day is marked. The
@@ -359,7 +427,6 @@ class DataExporterScheduleWorker(
             )
         }
 
-        notificationManager.cancel(1)
         return Result.success()
     }
 
@@ -383,7 +450,11 @@ class DataExporterScheduleWorker(
      * The result is null when the queue is empty or when every entry was
      * sent. The caller sends the new days then.
      */
-    private suspend fun flushQueue(queue: PayloadQueue, url: String): Result? {
+    private suspend fun flushQueue(
+        queue: PayloadQueue,
+        url: String,
+        apiKey: String,
+    ): Result? {
         val queued = queue.pending()
         if (queued.isEmpty()) {
             return null
@@ -394,6 +465,9 @@ class DataExporterScheduleWorker(
             try {
                 val response = httpClient.post(url) {
                     contentType(ContentType.Application.Json)
+                    if (apiKey.isNotBlank()) {
+                        header(API_KEY_HEADER, apiKey)
+                    }
                     setBody(entry.payload)
                 }
 
@@ -405,6 +479,15 @@ class DataExporterScheduleWorker(
                     )
                     // The entry stays in the queue. The server may not
                     // understand the payload yet.
+                    //
+                    // A status of 5xx is a problem of the server and not of
+                    // the payload, so the flush is stopped and the run is
+                    // retried. The entries that come after the one that
+                    // failed wait for the next attempt.
+                    if (response.status.value >= 500) {
+                        Log.e("DataExporterWorker", "The server failed, the flush is retried.")
+                        return Result.retry()
+                    }
                     return null
                 }
 
@@ -516,7 +599,12 @@ class DataExporterScheduleWorker(
                 timeRangeFilter = timeRangeFilter,
             )
         )
-        Log.d("DataExporterWorker", "Raw data: ${Gson().toJson(healthDataAggregate)}")
+        // The values of the aggregate are not written to the log. They are
+        // the health data of the user.
+        Log.d(
+            "DataExporterWorker",
+            "The aggregate was read for ${aggregateRecordSpecs.size} record type(s).",
+        )
 
         // Every record type becomes one entry with the aggregated values as
         // its fields. The daily summary keeps the four totals the server
@@ -545,7 +633,7 @@ class DataExporterScheduleWorker(
                 )
             }
         }
-        Log.d("DataExporterWorker", "Metrics: ${Gson().toJson(metrics)}")
+        Log.d("DataExporterWorker", "The metrics hold ${metrics.size} entry/entries.")
 
         // The record types without an aggregate are read as raw records. Each
         // of them becomes an entry of its own, so a day with several
@@ -555,7 +643,7 @@ class DataExporterScheduleWorker(
             ChangesPolicy.RawSource.READ -> readRawMetrics(day, timeRangeFilter)
             ChangesPolicy.RawSource.NONE -> emptyList()
         }
-        Log.d("DataExporterWorker", "Raw metrics: ${Gson().toJson(rawMetrics)}")
+        Log.d("DataExporterWorker", "The raw metrics hold ${rawMetrics.size} entry/entries.")
 
         // The daily summary keeps the totals the server writes to its own
         // measurement, so the existing dashboard data stays the same.

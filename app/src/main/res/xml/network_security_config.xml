@@ -1,8 +1,36 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!--
+   The app talks to a server that runs in the local network of the user or
+   in their tailnet. Both are networks that are not routed over the
+   internet, so the traffic between the phone and the server does not leave
+   the machine of the user.
+
+   The cleartext is therefore allowed for those networks only, and every
+   other destination has to speak HTTPS. The server of the stack speaks
+   HTTP today, and a cleartext connection to a host in the internet would
+   carry the health data of the user over a network that everybody can
+   read.
+
+   The private ranges are the ones that are not routed over the internet:
+   10.0.0.0/8, 172.16.0.0/12 and 192.168.0.0/16 for the local networks,
+   and 100.64.0.0/10 for the tailnet.
+-->
 <network-security-config>
-    <base-config cleartextTrafficPermitted="true">
+    <base-config cleartextTrafficPermitted="false">
         <trust-anchors>
             <certificates src="system" />
         </trust-anchors>
     </base-config>
+
+    <domain-config cleartextTrafficPermitted="true">
+        <!-- The local networks of the user. -->
+        <domain includeSubdomains="true">10.0.0.0</domain>
+        <domain includeSubdomains="true">172.16.0.0</domain>
+        <domain includeSubdomains="true">192.168.0.0</domain>
+        <!-- The tailnet of the user. -->
+        <domain includeSubdomains="true">100.64.0.0</domain>
+        <!-- The loopback, for a server on the phone itself. -->
+        <domain includeSubdomains="true">127.0.0.1</domain>
+        <domain includeSubdomains="true">localhost</domain>
+    </domain-config>
 </network-security-config>

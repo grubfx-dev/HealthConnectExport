@@ -43,6 +43,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.app.ActivityCompat
@@ -70,6 +71,12 @@ import dev.grubfx.healthconnect.ui.components.HealthConnectProblemsBanner
 
 val Context.dataStore: DataStore<Preferences> by preferencesDataStore(name = "settings")
 val EXPORT_DESTINATION_URI = stringPreferencesKey("export_destination_uri")
+
+// The key of the server. The server checks it on the endpoint of the
+// export, so that not everybody who can reach it writes into the
+// database. It is empty when the server names no key, and then the
+// request carries no key either.
+val API_KEY = stringPreferencesKey("api_key")
 
 class MainActivity : ComponentActivity() {
     @OptIn(ExperimentalMaterial3Api::class)
@@ -126,6 +133,7 @@ class MainActivity : ComponentActivity() {
                             )
 
                             ExportDestinationInputField()
+                            ApiKeyInputField()
                             RunDataExportButton()
                             ScheduleSwitch()
                         }
@@ -195,6 +203,43 @@ fun ExportDestinationInputField() {
             imeAction = ImeAction.Go
         ),
         onValueChange = { setFieldValue(it) })
+}
+
+/**
+ * The field for the key of the server.
+ *
+ * The key is the password of the endpoint of the export. The field shows
+ * it as a password, so it does not end up on a screenshot that somebody
+ * takes of the screen.
+ */
+@Composable
+fun ApiKeyInputField() {
+    val context = LocalContext.current
+    val (fieldValue, setFieldValue) = remember { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(true) {
+        setFieldValue(context.dataStore.data.map { it[API_KEY] }.first() ?: "")
+    }
+
+    LaunchedEffect(fieldValue) {
+        if (fieldValue == null) return@LaunchedEffect
+        context.dataStore.edit { it[API_KEY] = fieldValue }
+    }
+
+    TextField(
+        enabled = fieldValue != null,
+        placeholder = { Text("API key of the server") },
+        value = fieldValue ?: "Loading...",
+        maxLines = 1,
+        visualTransformation = PasswordVisualTransformation(),
+        keyboardOptions = KeyboardOptions(
+            KeyboardCapitalization.None,
+            autoCorrect = false,
+            keyboardType = KeyboardType.Password,
+            imeAction = ImeAction.Go
+        ),
+        onValueChange = { setFieldValue(it) }
+    )
 }
 
 @Composable
@@ -361,9 +406,19 @@ fun RequestHealthConnectPermissionButton(
     grantedStates: MutableMap<String, Boolean>,
 ) {
     val context = LocalContext.current
-    val healthConnectClient = remember { HealthConnectClient.getOrCreate(context) }
+    // Health Connect is not on every device. The client throws when it is
+    // missing, and the app would crash while it is drawn. The error is
+    // caught here, so the screen shows that Health Connect is missing
+    // instead of the app closing.
+    val healthConnectClient = remember { createHealthConnectClient(context) }
     val scope = rememberCoroutineScope()
     var isGranted by remember { mutableStateOf(false) }
+
+    if (healthConnectClient == null) {
+        grantedStates[HEALTH_CONNECT_KEY] = false
+        Text(text = "Health Connect is not installed on this device.")
+        return
+    }
 
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
@@ -406,15 +461,35 @@ fun RequestHealthConnectPermissionButton(
 }
 
 /**
+ * Creates the client of Health Connect, or answers with null when Health
+ * Connect is not installed on the device.
+ *
+ * The client throws when the provider of Health Connect is not there. That
+ * is not an error of the app, it is a device without the app, and the app
+ * has to keep running on it.
+ */
+private fun createHealthConnectClient(context: Context): HealthConnectClient? {
+    return try {
+        HealthConnectClient.getOrCreate(context)
+    } catch (e: Exception) {
+        Log.e("MainActivity", "Health Connect is not available on this device", e)
+        null
+    }
+}
+
+/**
  * Checks whether every Health Connect permission the exporter needs has
- * been granted. The background and history permissions are only relevant
- * for the features that use them, so they are checked separately.
+ * been granted. The background and history permissions are checked as
+ * well, because the export in the background is one of the features of the
+ * app. Without them the background export returns empty days, and the
+ * screen would say that everything is in order.
  */
 private suspend fun checkHealthConnectPermissions(
     healthConnectClient: HealthConnectClient,
 ): Boolean {
     val granted = healthConnectClient.permissionController.getGrantedPermissions()
-    val missing = readonlyHealthConnectPermissions.filter { it !in granted }
+    val missing =
+        (readonlyHealthConnectPermissions + backgroundAndHistoryPermissions).filter { it !in granted }
     Log.d("MainActivity", "Missing Health Connect permissions: $missing")
     return missing.isEmpty()
 }

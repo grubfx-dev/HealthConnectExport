@@ -23,12 +23,12 @@ jobs:
 
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
       - name: Setup Java
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with:
           distribution: 'temurin'
           java-version: 21
@@ -57,6 +57,13 @@ jobs:
       - name: Check that the metric registry matches the SDK
         run: ./gradlew --no-daemon checkMetricsUpToDate
 
+      # The tests run before the APK is built. A release that is built from
+      # a code that fails its own tests is a release that carries the bug
+      # into the hands of the user, and the tests of the project are the
+      # cheapest place to catch it.
+      - name: Run the unit tests
+        run: ./gradlew --no-daemon testDebugUnitTest
+
       - name: Build Release APK
         env:
           HECEXP_VERSION: ${{ steps.version.outputs.version }}
@@ -74,7 +81,7 @@ jobs:
       # other repository of it. The APK is eleven megabytes.
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.version.outputs.version_tag }}
           name: Release ${{ steps.version.outputs.version_tag }}
