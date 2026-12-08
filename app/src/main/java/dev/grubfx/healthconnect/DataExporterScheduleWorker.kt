@@ -60,6 +60,15 @@ val LAST_SYNC_TIMESTAMP = longPreferencesKey("last_sync_timestamp")
  */
 const val API_KEY_HEADER = "x-api-key"
 
+/**
+ * Separate IDs for the ongoing progress notification and error notifications.
+ * Using the same ID would cause the `finally` block that clears the progress
+ * notification to immediately wipe out any error notification shown during
+ * the export.
+ */
+private const val NOTIFICATION_ID_PROGRESS = 1
+private const val NOTIFICATION_ID_ERROR = 2
+
 // a set of all readable permissions
 //
 // The list of the record classes comes from the generated registry, so a
@@ -147,9 +156,9 @@ class DataExporterScheduleWorker(
                 "DataExporterWorker",
                 "Health Connect permissions not granted, missing: $missingPermissions"
             )
-            notificationManager.cancel(1)
+            notificationManager.cancel(NOTIFICATION_ID_PROGRESS)
             notificationManager.notify(
-                1,
+                NOTIFICATION_ID_ERROR,
                 createExceptionNotification(
                     IllegalStateException(
                         "Health Connect permissions are missing: $missingPermissions"
@@ -179,16 +188,16 @@ class DataExporterScheduleWorker(
                 .setContentText("Exporting Health Connect data to the cloud")
                 .setSmallIcon(R.drawable.ic_launcher_foreground).setOngoing(true).build()
 
-        notificationManager.notify(1, foregroundNotification)
+        notificationManager.notify(NOTIFICATION_ID_PROGRESS, foregroundNotification)
 
         // The notification of the running export is removed in every case.
         // It is a notification that cannot be swiped away, so a path that
         // returns without removing it leaves it on the screen of the user
         // until the app is started by hand.
         try {
-            return runExport(prefs, exportDestination, prefs[API_KEY] ?: "")
+            return runExport(prefs, exportDestination, apiKey)
         } finally {
-            notificationManager.cancel(1)
+            notificationManager.cancel(NOTIFICATION_ID_PROGRESS)
         }
     }
 
@@ -354,9 +363,12 @@ class DataExporterScheduleWorker(
                     // The payload is kept, so the day is not lost when the
                     // server comes back.
                     queue.enqueue(day.toString(), payload, now)
-                    notificationManager.cancel(1)
-                    notificationManager.notify(1, createExceptionNotification(
-                        IllegalStateException("Server rejected the payload: ${response.status}")))
+                    notificationManager.notify(
+                        NOTIFICATION_ID_ERROR,
+                        createExceptionNotification(
+                            IllegalStateException("Server rejected the payload: ${response.status}")
+                        )
+                    )
                     // A status of 5xx is a problem of the server, not of the
                     // payload: the server is busy, overloaded or in the
                     // middle of something else. The same payload would be
@@ -389,8 +401,7 @@ class DataExporterScheduleWorker(
                 // because the sync timestamp is not advanced and the day
                 // would be read again, but with the values of a later day.
                 queue.enqueue(day.toString(), payload, now)
-                notificationManager.cancel(1)
-                notificationManager.notify(1, createExceptionNotification(e))
+                notificationManager.notify(NOTIFICATION_ID_ERROR, createExceptionNotification(e))
                 // A transport failure is worth another attempt. Returning retry()
                 // is what makes WorkManager apply the configured backoff.
                 return Result.retry()
@@ -427,6 +438,7 @@ class DataExporterScheduleWorker(
             )
         }
 
+        notificationManager.cancel(NOTIFICATION_ID_ERROR)
         return Result.success()
     }
 
@@ -496,8 +508,7 @@ class DataExporterScheduleWorker(
             } catch (e: Exception) {
                 Log.e("DataExporterWorker", "Failed to send the queued payload", e)
 
-                notificationManager.cancel(1)
-                notificationManager.notify(1, createExceptionNotification(e))
+                notificationManager.notify(NOTIFICATION_ID_ERROR, createExceptionNotification(e))
                 // The transport is the problem, not the payload. The
                 // entries stay in the queue and the run is worth another
                 // attempt.
