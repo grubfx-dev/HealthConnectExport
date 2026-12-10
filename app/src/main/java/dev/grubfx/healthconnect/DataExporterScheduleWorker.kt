@@ -9,8 +9,10 @@ import android.util.Log
 import androidx.core.app.NotificationCompat
 import androidx.core.content.getSystemService
 import androidx.health.connect.client.HealthConnectClient
+import androidx.health.connect.client.aggregate.AggregationResult
 import androidx.health.connect.client.permission.HealthPermission
 import androidx.health.connect.client.records.*
+import androidx.health.connect.client.request.AggregateGroupByPeriodRequest
 import androidx.health.connect.client.request.AggregateRequest
 import androidx.health.connect.client.request.ReadRecordsRequest
 import androidx.health.connect.client.time.TimeRangeFilter
@@ -35,6 +37,8 @@ import androidx.datastore.preferences.core.longPreferencesKey
 import androidx.datastore.preferences.core.edit
 import java.time.Instant
 import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.Period
 import java.time.ZoneId
 import java.time.ZoneOffset
 
@@ -74,6 +78,11 @@ const val PROGRESS_MESSAGE = "progress_message"
 const val PROGRESS_CURRENT = "progress_current"
 const val PROGRESS_TOTAL = "progress_total"
 const val OUTPUT_MESSAGE = "output_message"
+const val INPUT_FULL_HISTORY = "full_history"
+
+private const val BACKFILL_CHUNK_DAYS = 30L
+private const val BACKFILL_MAX_CHUNKS = 120 // ~10 years
+private const val BACKFILL_MAX_EMPTY_CHUNKS = 3 // stop after 90 consecutive empty days
 
 // a set of all readable permissions
 //
@@ -231,8 +240,13 @@ class DataExporterScheduleWorker(
         // It is a notification that cannot be swiped away, so a path that
         // returns without removing it leaves it on the screen of the user
         // until the app is started by hand.
+        val fullHistory = inputData.getBoolean(INPUT_FULL_HISTORY, false)
         try {
-            return runExport(prefs, exportDestination, apiKey)
+            return if (fullHistory) {
+                runFullHistoryExport(exportDestination, apiKey)
+            } else {
+                runExport(prefs, exportDestination, apiKey)
+            }
         } finally {
             notificationManager.cancel(NOTIFICATION_ID_PROGRESS)
         }
@@ -899,10 +913,318 @@ class DataExporterScheduleWorker(
             ?.invoke(record)
 
     /**
-     * Reads the time of a record in milliseconds since the epoch.
+     * Walks backwards through Health Connect history in 30-day chunks and
+     * exports every day that has data and is not yet marked as delivered.
      *
-     * The base type of the records has no time, the property is declared by
-     * the concrete type. A record without a time falls back to the start of
-     * the day, so the entry still has a position in the series.
+     * Uses `aggregateGroupByPeriod(Period.ofDays(1))` (1 API call per 30 days)
+     * and chunked `readRecords()` for raw record types (at most 11 calls per
+     * 30 days) to stay well within Health Connect's rate limit. Already
+     * delivered days are skipped so a paused or interrupted backfill resumes
+     * cleanly on the next tap.
      */
+    private suspend fun runFullHistoryExport(
+        exportDestination: String,
+        apiKey: String,
+    ): Result {
+        val granted = healthConnect.permissionController.getGrantedPermissions()
+        if (HealthPermission.PERMISSION_READ_HEALTH_DATA_HISTORY !in granted) {
+            val msg = "History permission (READ_HEALTH_DATA_HISTORY) is not granted"
+            notificationManager.notify(
+                NOTIFICATION_ID_ERROR,
+                createExceptionNotification(IllegalStateException(msg)),
+            )
+            return Result.failure(workDataOf(OUTPUT_MESSAGE to msg))
+        }
+
+        val url = if (exportDestination.startsWith("http://") ||
+            exportDestination.startsWith("https://")
+        ) {
+            exportDestination
+        } else {
+            "http://$exportDestination"
+        }
+
+        val queue = PayloadQueue(applicationContext)
+        val flushResult = flushQueue(queue, url, apiKey)
+        if (flushResult != null) {
+            return flushResult
+        }
+
+        val now = System.currentTimeMillis()
+        val zone = ZoneId.systemDefault()
+        val today = Instant.ofEpochMilli(now).atZone(zone).toLocalDate()
+        val deliveredDays = queue.deliveredDays().toMutableSet()
+        val allAggregateMetrics = aggregateRecordSpecs
+            .flatMap { spec -> spec.metrics }
+            .map { it.metric }
+            .toSet()
+
+        var chunkEndInclusive = today
+        var emptyChunks = 0
+        var exportedDays = 0
+
+        for (chunkIndex in 0 until BACKFILL_MAX_CHUNKS) {
+            val chunkStart = chunkEndInclusive.minusDays(BACKFILL_CHUNK_DAYS - 1)
+            val daysInChunk = generateSequence(chunkStart) { it.plusDays(1) }
+                .takeWhile { !it.isAfter(chunkEndInclusive) }
+                .toList()
+
+            val daysToProcess = daysInChunk.filter { day ->
+                day == today || day.toString() !in deliveredDays
+            }
+
+            if (daysToProcess.isEmpty()) {
+                // Every day in this 30-day window is already delivered.
+                emptyChunks = 0
+                chunkEndInclusive = chunkStart.minusDays(1)
+                continue
+            }
+
+            reportProgress(
+                "Backfill: reading $chunkStart .. $chunkEndInclusive ($exportedDays exported)…",
+            )
+
+            val aggEndLocal = if (chunkEndInclusive == today) {
+                LocalDateTime.ofInstant(Instant.ofEpochMilli(now), zone)
+            } else {
+                chunkEndInclusive.plusDays(1).atStartOfDay()
+            }
+
+            val bucketsByDay: Map<LocalDate, AggregationResult> = try {
+                healthConnect.aggregateGroupByPeriod(
+                    AggregateGroupByPeriodRequest(
+                        metrics = allAggregateMetrics,
+                        timeRangeFilter = TimeRangeFilter.between(
+                            chunkStart.atStartOfDay(),
+                            aggEndLocal,
+                        ),
+                        timeRangeSlicer = Period.ofDays(1),
+                    )
+                ).associate { it.startTime.toLocalDate() to it.result }
+            } catch (e: Exception) {
+                if (isQuotaException(e)) {
+                    val msg = "Backfill paused (Health Connect quota) — exported $exportedDays day(s) down to $chunkEndInclusive. Tap again later to resume."
+                    Log.w("DataExporterWorker", msg, e)
+                    return Result.success(workDataOf(OUTPUT_MESSAGE to msg))
+                }
+                Log.e("DataExporterWorker", "Backfill aggregate failed for $chunkStart..$chunkEndInclusive", e)
+                notificationManager.notify(NOTIFICATION_ID_ERROR, createExceptionNotification(e))
+                return Result.retry()
+            }
+
+            val rawRangeStart = chunkStart.atStartOfDay(zone).toInstant()
+            val rawRangeEnd = if (chunkEndInclusive == today) {
+                Instant.ofEpochMilli(now)
+            } else {
+                chunkEndInclusive.plusDays(1).atStartOfDay(zone).toInstant()
+            }
+
+            val rawByDay: Map<String, List<Map<String, Any>>> = try {
+                readRawMetricsByDay(TimeRangeFilter.between(rawRangeStart, rawRangeEnd))
+            } catch (e: Exception) {
+                if (isQuotaException(e)) {
+                    val msg = "Backfill paused (Health Connect quota) — exported $exportedDays day(s) down to $chunkEndInclusive. Tap again later to resume."
+                    Log.w("DataExporterWorker", msg, e)
+                    return Result.success(workDataOf(OUTPUT_MESSAGE to msg))
+                }
+                throw e
+            }
+
+            var chunkHasAnyData = false
+
+            for ((idx, day) in daysToProcess.withIndex()) {
+                val aggregate = bucketsByDay[day]
+                val timestampOfDay = day.atStartOfDay(ZoneOffset.UTC).toInstant().toEpochMilli()
+                val metrics = if (aggregate != null) {
+                    buildAggregateMetricEntries(day, timestampOfDay, aggregate)
+                } else {
+                    emptyList()
+                }
+                val rawMetrics = rawByDay[day.toString()].orEmpty()
+                val jsonValues = buildDailySummaryValues(aggregate)
+
+                val hasDailyValues = (jsonValues["steps"]?.toLong() ?: 0L) > 0L ||
+                    (jsonValues["active_calories"]?.toDouble() ?: 0.0) > 0.0 ||
+                    (jsonValues["total_calories"]?.toDouble() ?: 0.0) > 0.0 ||
+                    (jsonValues["sleep_duration_seconds"]?.toLong() ?: 0L) > 0L
+
+                if (metrics.isEmpty() && rawMetrics.isEmpty() && !hasDailyValues) {
+                    continue
+                }
+
+                chunkHasAnyData = true
+                reportProgress(
+                    "Backfill: sending $day ($exportedDays exported)…",
+                    idx,
+                    daysToProcess.size,
+                )
+
+                val payload = Gson().toJson(
+                    mapOf(
+                        "device_id" to "${Build.MANUFACTURER}-${Build.MODEL}".lowercase(),
+                        "time" to now,
+                        "date" to day.toString(),
+                        "data" to jsonValues,
+                        "metrics" to metrics + rawMetrics,
+                    )
+                )
+
+                try {
+                    val response = httpClient.post(url) {
+                        contentType(ContentType.Application.Json)
+                        if (apiKey.isNotBlank()) {
+                            header(API_KEY_HEADER, apiKey)
+                        }
+                        setBody(payload)
+                    }
+
+                    if (!response.status.isSuccess()) {
+                        Log.e("DataExporterWorker", "Backfill rejected for $day with ${response.status}")
+                        notificationManager.notify(
+                            NOTIFICATION_ID_ERROR,
+                            createExceptionNotification(
+                                IllegalStateException("Server rejected $day: ${response.status}")
+                            ),
+                        )
+                        return if (response.status.value >= 500) {
+                            Result.retry()
+                        } else {
+                            Result.failure(
+                                workDataOf(OUTPUT_MESSAGE to "Server rejected $day (${response.status.value})")
+                            )
+                        }
+                    }
+
+                    queue.markDeliveredIfAbsent(day.toString(), now)
+                    deliveredDays.add(day.toString())
+                    exportedDays++
+                } catch (e: Exception) {
+                    Log.e("DataExporterWorker", "Backfill transport error on $day", e)
+                    notificationManager.notify(NOTIFICATION_ID_ERROR, createExceptionNotification(e))
+                    return Result.retry()
+                }
+            }
+
+            if (chunkHasAnyData) {
+                emptyChunks = 0
+            } else {
+                emptyChunks++
+                if (emptyChunks >= BACKFILL_MAX_EMPTY_CHUNKS) {
+                    Log.d(
+                        "DataExporterWorker",
+                        "Backfill reached $emptyChunks consecutive empty 30-day chunks at $chunkStart; stopping.",
+                    )
+                    break
+                }
+            }
+
+            chunkEndInclusive = chunkStart.minusDays(1)
+        }
+
+        // Advance last sync timestamp so subsequent regular runs stay in sync.
+        applicationContext.dataStore.edit { it[LAST_SYNC_TIMESTAMP] = now }
+        notificationManager.cancel(NOTIFICATION_ID_ERROR)
+        val summary = "Full history export complete: $exportedDays day(s) exported"
+        Log.d("DataExporterWorker", summary)
+        return Result.success(workDataOf(OUTPUT_MESSAGE to summary))
+    }
+
+    private fun buildAggregateMetricEntries(
+        day: LocalDate,
+        timestampOfDay: Long,
+        healthDataAggregate: AggregationResult,
+    ): List<Map<String, Any>> = aggregateRecordSpecs.mapNotNull { spec ->
+        val values = spec.metrics
+            .mapNotNull { metricSpec ->
+                val result = healthDataAggregate[metricSpec.metric] ?: return@mapNotNull null
+                val value = metricSpec.read(result)
+                if (value == 0.0) null else metricSpec.name to value
+            }
+            .toMap()
+
+        if (values.isEmpty()) {
+            null
+        } else {
+            mapOf(
+                "metric" to spec.type,
+                "record_id" to day.toString(),
+                "time" to timestampOfDay,
+                "values" to values,
+            )
+        }
+    }
+
+    private fun buildDailySummaryValues(
+        healthDataAggregate: AggregationResult?,
+    ): HashMap<String, Number> {
+        val jsonValues = HashMap<String, Number>()
+        jsonValues["steps"] = healthDataAggregate?.get(StepsRecord.COUNT_TOTAL) ?: 0
+        jsonValues["active_calories"] =
+            healthDataAggregate?.get(ActiveCaloriesBurnedRecord.ACTIVE_CALORIES_TOTAL)?.inKilocalories
+                ?: 0
+        jsonValues["total_calories"] =
+            healthDataAggregate?.get(TotalCaloriesBurnedRecord.ENERGY_TOTAL)?.inKilocalories ?: 0
+        jsonValues["sleep_duration_seconds"] =
+            healthDataAggregate?.get(SleepSessionRecord.SLEEP_DURATION_TOTAL)?.seconds ?: 0
+        return jsonValues
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private suspend fun readRawMetricsByDay(
+        timeRangeFilter: TimeRangeFilter,
+    ): Map<String, List<Map<String, Any>>> {
+        val byDay = mutableMapOf<String, MutableList<Map<String, Any>>>()
+
+        for (spec in rawRecordSpecs) {
+            try {
+                var pageToken: String? = null
+                do {
+                    val response = healthConnect.readRecords(
+                        ReadRecordsRequest(
+                            recordType = spec.recordClass as kotlin.reflect.KClass<Record>,
+                            timeRangeFilter = timeRangeFilter,
+                            pageToken = pageToken,
+                        )
+                    )
+                    pageToken = response.pageToken
+
+                    for (record in response.records) {
+                        val values = spec.fields
+                            .mapNotNull { field ->
+                                val value = field.read(fieldValue(record, field))
+                                if (value == 0.0) null else field.name to value
+                            }
+                            .toMap()
+
+                        if (values.isNotEmpty()) {
+                            val time = recordTime(record)
+                            val day = recordDay(record)
+                            byDay.getOrPut(day) { mutableListOf() }.add(
+                                mapOf(
+                                    "metric" to spec.type,
+                                    "record_id" to recordId(spec.type, record, time),
+                                    "time" to time,
+                                    "values" to values,
+                                ),
+                            )
+                        }
+                    }
+                } while (!pageToken.isNullOrEmpty())
+            } catch (e: SecurityException) {
+                Log.w("DataExporterWorker", "No permission for ${spec.type}: ${e.message}")
+            } catch (e: Exception) {
+                if (isQuotaException(e)) {
+                    throw e
+                }
+                Log.e("DataExporterWorker", "Failed to read ${spec.type}", e)
+            }
+        }
+
+        return byDay
+    }
+
+    private fun isQuotaException(e: Exception): Boolean {
+        val msg = e.message?.lowercase().orEmpty()
+        return msg.contains("quota") || msg.contains("rate limit")
+    }
 }

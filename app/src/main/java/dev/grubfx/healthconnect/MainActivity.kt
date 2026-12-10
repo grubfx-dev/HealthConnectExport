@@ -21,6 +21,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -63,8 +64,10 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.work.OneTimeWorkRequest
+import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkInfo
 import androidx.work.WorkManager
+import androidx.work.workDataOf
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
@@ -267,18 +270,37 @@ fun RunDataExportButton() {
     val isRunning = activeWork != null
 
     Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Button(
-            enabled = !isRunning,
-            onClick = {
-                Log.d("MainActivity", "Enqueuing DataExport work")
-                workManager.enqueueUniqueWork(
-                    WORK_NAME_ONCE,
-                    androidx.work.ExistingWorkPolicy.REPLACE,
-                    OneTimeWorkRequest.from(DataExporterScheduleWorker::class.java)
-                )
-            },
-        ) {
-            Text(text = if (isRunning) "Exporting…" else "Run Data Export")
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                enabled = !isRunning,
+                onClick = {
+                    Log.d("MainActivity", "Enqueuing DataExport work")
+                    workManager.enqueueUniqueWork(
+                        WORK_NAME_ONCE,
+                        androidx.work.ExistingWorkPolicy.REPLACE,
+                        OneTimeWorkRequest.from(DataExporterScheduleWorker::class.java)
+                    )
+                },
+            ) {
+                Text(text = if (isRunning) "Exporting…" else "Run Data Export")
+            }
+
+            OutlinedButton(
+                enabled = !isRunning,
+                onClick = {
+                    Log.d("MainActivity", "Enqueuing full history DataExport work")
+                    val request = OneTimeWorkRequestBuilder<DataExporterScheduleWorker>()
+                        .setInputData(workDataOf(INPUT_FULL_HISTORY to true))
+                        .build()
+                    workManager.enqueueUniqueWork(
+                        WORK_NAME_ONCE,
+                        androidx.work.ExistingWorkPolicy.REPLACE,
+                        request,
+                    )
+                },
+            ) {
+                Text(text = "Export Full History")
+            }
         }
 
         if (activeWork != null) {
