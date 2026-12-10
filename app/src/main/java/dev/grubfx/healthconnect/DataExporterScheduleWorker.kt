@@ -16,6 +16,7 @@ import androidx.health.connect.client.request.ReadRecordsRequest
 import androidx.health.connect.client.time.TimeRangeFilter
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
+import androidx.work.workDataOf
 import com.google.gson.Gson
 import dev.grubfx.healthconnect.queue.PayloadQueue
 import dev.grubfx.healthconnect.queue.QueuePolicy
@@ -68,6 +69,11 @@ const val API_KEY_HEADER = "x-api-key"
  */
 private const val NOTIFICATION_ID_PROGRESS = 1
 private const val NOTIFICATION_ID_ERROR = 2
+
+const val PROGRESS_MESSAGE = "progress_message"
+const val PROGRESS_CURRENT = "progress_current"
+const val PROGRESS_TOTAL = "progress_total"
+const val OUTPUT_MESSAGE = "output_message"
 
 // a set of all readable permissions
 //
@@ -144,9 +150,43 @@ class DataExporterScheduleWorker(
         return missing
     }
 
+    private fun createProgressNotification(
+        message: String,
+        current: Int = 0,
+        total: Int = 0,
+    ): Notification {
+        return NotificationCompat.Builder(applicationContext, "export")
+            .setContentTitle("Exporting Health Connect data")
+            .setContentText(message)
+            .setProgress(total, current, total <= 0)
+            .setSmallIcon(R.drawable.ic_launcher_foreground)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .build()
+    }
+
+    private suspend fun reportProgress(
+        message: String,
+        current: Int = 0,
+        total: Int = 0,
+    ) {
+        setProgress(
+            workDataOf(
+                PROGRESS_MESSAGE to message,
+                PROGRESS_CURRENT to current,
+                PROGRESS_TOTAL to total,
+            )
+        )
+        notificationManager.notify(
+            NOTIFICATION_ID_PROGRESS,
+            createProgressNotification(message, current, total),
+        )
+    }
+
     override suspend fun doWork(): Result {
         Log.d("DataExporterWorker", "doWork() started")
-        val notificationChannel = createNotificationChannel()
+        createNotificationChannel()
+        reportProgress("Checking Health Connect permissions…")
 
         Log.d("DataExporterWorker", "Checking exports prerequisites")
         val missingPermissions = missingHealthConnectPermissions(healthConnect)
@@ -168,7 +208,9 @@ class DataExporterScheduleWorker(
             // The failure is not a retry. A retry runs the worker again with
             // the same missing permission, and the user has to grant it in
             // the app first.
-            return Result.failure()
+            return Result.failure(
+                workDataOf(OUTPUT_MESSAGE to "Missing Health Connect permissions")
+            )
         }
         Log.d("DataExporterWorker", "Health Connect permissions granted")
 
@@ -178,17 +220,12 @@ class DataExporterScheduleWorker(
 
         if (exportDestination.isNullOrBlank()) {
             Log.d("DataExporterWorker", "Export destination not set")
-            return Result.failure()
+            notificationManager.cancel(NOTIFICATION_ID_PROGRESS)
+            return Result.failure(
+                workDataOf(OUTPUT_MESSAGE to "Export destination is not set")
+            )
         }
         Log.d("DataExporterWorker", "✅ Export destination set")
-
-        val foregroundNotification =
-            NotificationCompat.Builder(applicationContext, notificationChannel.id)
-                .setContentTitle("Exporting data")
-                .setContentText("Exporting Health Connect data to the cloud")
-                .setSmallIcon(R.drawable.ic_launcher_foreground).setOngoing(true).build()
-
-        notificationManager.notify(NOTIFICATION_ID_PROGRESS, foregroundNotification)
 
         // The notification of the running export is removed in every case.
         // It is a notification that cannot be swiped away, so a path that
@@ -263,7 +300,10 @@ class DataExporterScheduleWorker(
         val changesReader = ChangesReader(applicationContext)
         val storedToken = changesReader.storedToken()
         val changes = if (storedToken != null) {
-            changesReader.readChanges(storedToken)
+            reportProgress("Reading Health Connect changes…")
+            changesReader.readChanges(storedToken) { page, daysTouched ->
+                reportProgress("Reading changes (page $page, $daysTouched day(s))…")
+            }
         } else {
             null
         }
@@ -322,7 +362,11 @@ class DataExporterScheduleWorker(
         // Every day is sent as its own payload. The server upserts the
         // summary per date, so a day that is sent twice overwrites itself
         // instead of ending up twice in the database.
-        for (day in daysToRead) {
+        for ((index, day) in daysToRead.withIndex()) {
+            val step = index + 1
+            val total = daysToRead.size
+            reportProgress("Reading $day ($step/$total)…", index, total)
+
             // Where the raw records of this day come from. A day the server
             // holds already comes from the changes, a day the server does
             // not hold yet is read from Health Connect.
@@ -342,6 +386,7 @@ class DataExporterScheduleWorker(
             // everything that has the permission to read it, including the
             // tools that collect them.
             Log.d("DataExporterWorker", "The payload for $day is built.")
+            reportProgress("Sending $day ($step/$total)…", index, total)
 
             try {
                 Log.d("DataExporterWorker", "Exporting data to $url")
@@ -384,7 +429,9 @@ class DataExporterScheduleWorker(
                         Result.retry()
                     } else {
                         Log.e("DataExporterWorker", "The payload was rejected, the export is not retried.")
-                        Result.failure()
+                        Result.failure(
+                            workDataOf(OUTPUT_MESSAGE to "Server rejected $day (${response.status.value})")
+                        )
                     }
                 }
 
@@ -439,7 +486,12 @@ class DataExporterScheduleWorker(
         }
 
         notificationManager.cancel(NOTIFICATION_ID_ERROR)
-        return Result.success()
+        val summary = if (daysToRead.isEmpty()) {
+            "Up to date — nothing new to export"
+        } else {
+            "Exported ${daysToRead.size} day(s)"
+        }
+        return Result.success(workDataOf(OUTPUT_MESSAGE to summary))
     }
 
     /**
@@ -473,7 +525,12 @@ class DataExporterScheduleWorker(
         }
 
         Log.d("DataExporterWorker", "Sending ${queued.size} queued payload(s)")
-        for (entry in queued) {
+        for ((index, entry) in queued.withIndex()) {
+            reportProgress(
+                "Sending queued ${entry.day} (${index + 1}/${queued.size})…",
+                index,
+                queued.size,
+            )
             try {
                 val response = httpClient.post(url) {
                     contentType(ContentType.Application.Json)

@@ -1,35 +1,30 @@
 package dev.grubfx.healthconnect
 
 import androidx.health.connect.client.records.Record
+import java.lang.reflect.Method
 import java.time.Instant
-import java.time.LocalDate
 import java.time.ZoneId
+import java.util.concurrent.ConcurrentHashMap
+
+private val timeMethodCache = ConcurrentHashMap<Class<*>, Method>()
 
 /**
  * The time of a record in milliseconds since the epoch.
  *
- * The base type of the records has no time, the property is declared by the
- * concrete type. A record that holds an interval has a start and an end,
- * and it is counted for the day it starts in, so its start is the time of
- * the record. A record with neither falls back to zero, so the entry still
- * has a position in the series.
- *
- * The function is used by the export and by the reader of the changes, and
- * both have to agree about the time of a record, because the time is half
- * of the identity of a point in the database.
+ * `InstantaneousRecord` and `IntervalRecord` are internal in the Health Connect
+ * SDK, so the timestamp getter (`getTime` or `getStartTime`) is looked up once
+ * per concrete record class and cached for fast repeated access during
+ * changelog pagination.
  */
 fun recordTime(record: Record): Long {
-    val time = record.javaClass.methods
-        .firstOrNull { it.name == "getTime" }
-        ?.invoke(record) as? Instant
-    if (time != null) {
-        return time.toEpochMilli()
+    val clazz = record.javaClass
+    val method = timeMethodCache.computeIfAbsent(clazz) { c ->
+        c.methods.firstOrNull { it.name == "getTime" && it.parameterCount == 0 }
+            ?: c.methods.firstOrNull { it.name == "getStartTime" && it.parameterCount == 0 }
+            ?: Record::class.java.methods.first() // sentinel fallback (never returns Instant)
     }
-
-    val start = record.javaClass.methods
-        .firstOrNull { it.name == "getStartTime" }
-        ?.invoke(record) as? Instant
-    return start?.toEpochMilli() ?: 0L
+    val instant = method.invoke(record) as? Instant
+    return instant?.toEpochMilli() ?: 0L
 }
 
 /**

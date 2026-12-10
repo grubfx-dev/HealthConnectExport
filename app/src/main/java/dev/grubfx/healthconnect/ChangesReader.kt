@@ -26,22 +26,23 @@ val CHANGES_TOKEN = stringPreferencesKey("changes_token")
  * on. A record of yesterday that is added today belongs to yesterday, and
  * the totals of yesterday have to be read again.
  *
- * @param byDay the records that were added or changed, by the day of the
- *   record.
+ * Only raw record types (types without aggregate metrics) are retained in
+ * [byDay]. High-frequency aggregated types (heart rate, steps, calories,
+ * speed, etc.) only record their day in [days] so the worker knows which days
+ * to re-aggregate without holding hundreds of megabytes of records in memory.
+ *
+ * @param days every local day that carries at least one upserted record.
+ * @param byDay raw records that were added or changed, grouped by local day.
  * @param deletedIds the ids of the records that were deleted.
  * @param nextToken the token that marks the point in time up to which the
  *   changes were read.
  */
 data class ChangedRecords(
+    val days: Set<String>,
     val byDay: Map<String, List<Record>>,
     val deletedIds: Set<String>,
     val nextToken: String,
-) {
-    /**
-     * The days that carry a change.
-     */
-    val days: Set<String> get() = byDay.keys
-}
+)
 
 /**
  * Reads the changes of Health Connect.
@@ -91,14 +92,22 @@ class ChangesReader(private val context: Context) {
      * The result is null when the token expired. The caller has to read the
      * days the old way then and needs a new token.
      */
-    suspend fun readChanges(token: String): ChangedRecords? {
+    private val rawRecordClasses = rawRecordSpecs.map { it.recordClass }.toSet()
+
+    suspend fun readChanges(
+        token: String,
+        onPageRead: suspend (page: Int, daysTouched: Int) -> Unit = { _, _ -> },
+    ): ChangedRecords? {
         var currentToken: String = token
 
+        val days = mutableSetOf<String>()
         val byDay = mutableMapOf<String, MutableList<Record>>()
         val deletedIds = mutableSetOf<String>()
+        var page = 0
 
         while (true) {
             val response = healthConnect.getChanges(currentToken)
+            page++
 
             if (response.changesTokenExpired) {
                 Log.w(TAG, "The token expired, the days have to be read again")
@@ -117,7 +126,13 @@ class ChangesReader(private val context: Context) {
                             // its own records are of no interest here.
                             continue
                         }
-                        byDay.getOrPut(recordDay(record)) { mutableListOf() }.add(record)
+                        val day = recordDay(record)
+                        days.add(day)
+                        // Only keep raw records in memory; aggregated types
+                        // are re-read via healthConnect.aggregate() per day.
+                        if (record::class in rawRecordClasses) {
+                            byDay.getOrPut(day) { mutableListOf() }.add(record)
+                        }
                     }
 
                     is DeletionChange -> {
@@ -130,6 +145,7 @@ class ChangesReader(private val context: Context) {
                 }
             }
 
+            onPageRead(page, days.size)
             currentToken = response.nextChangesToken
 
             if (!response.hasMore) {
@@ -139,10 +155,16 @@ class ChangesReader(private val context: Context) {
 
         Log.d(
             TAG,
-            "The changes touch ${byDay.size} day(s) and ${deletedIds.size} deletion(s)",
+            "The changes touch ${days.size} day(s), ${byDay.values.sumOf { it.size }} raw record(s) " +
+                "and ${deletedIds.size} deletion(s) across $page page(s)",
         )
 
-        return ChangedRecords(byDay.mapValues { it.value.toList() }, deletedIds, currentToken)
+        return ChangedRecords(
+            days = days.toSet(),
+            byDay = byDay.mapValues { it.value.toList() },
+            deletedIds = deletedIds,
+            nextToken = currentToken,
+        )
     }
 
     /**

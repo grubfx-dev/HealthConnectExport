@@ -19,6 +19,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
@@ -31,6 +33,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -60,12 +63,14 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.work.OneTimeWorkRequest
+import androidx.work.WorkInfo
 import androidx.work.WorkManager
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import dev.grubfx.healthconnect.ui.theme.HealthConnectExportsTheme
 import dev.grubfx.healthconnect.ui.viewmodels.ExporterBackgroundWorkViewModel
+import dev.grubfx.healthconnect.ui.viewmodels.WORK_NAME
 import dev.grubfx.healthconnect.ui.viewmodels.WORK_NAME_ONCE
 import dev.grubfx.healthconnect.ui.components.HealthConnectProblemsBanner
 
@@ -245,17 +250,79 @@ fun ApiKeyInputField() {
 @Composable
 fun RunDataExportButton() {
     val context = LocalContext.current
-    val workManager = WorkManager.getInstance(context)
+    val workManager = remember(context) { WorkManager.getInstance(context) }
+    val manualWorkInfos by workManager
+        .getWorkInfosForUniqueWorkFlow(WORK_NAME_ONCE)
+        .collectAsState(initial = emptyList())
+    val scheduledWorkInfos by workManager
+        .getWorkInfosForUniqueWorkFlow(WORK_NAME)
+        .collectAsState(initial = emptyList())
 
-    Button(onClick = {
-        Log.d("MainActivity", "Enqueuing DataExport work")
-        workManager.enqueueUniqueWork(
-            WORK_NAME_ONCE,
-            androidx.work.ExistingWorkPolicy.REPLACE,
-            OneTimeWorkRequest.from(DataExporterScheduleWorker::class.java)
-        )
-    }) {
-        Text(text = "Run Data Export")
+    val activeWork = manualWorkInfos.firstOrNull {
+        it.state == WorkInfo.State.RUNNING || it.state == WorkInfo.State.ENQUEUED
+    } ?: scheduledWorkInfos.firstOrNull {
+        it.state == WorkInfo.State.RUNNING
+    }
+    val latestManualWork = manualWorkInfos.firstOrNull()
+    val isRunning = activeWork != null
+
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Button(
+            enabled = !isRunning,
+            onClick = {
+                Log.d("MainActivity", "Enqueuing DataExport work")
+                workManager.enqueueUniqueWork(
+                    WORK_NAME_ONCE,
+                    androidx.work.ExistingWorkPolicy.REPLACE,
+                    OneTimeWorkRequest.from(DataExporterScheduleWorker::class.java)
+                )
+            },
+        ) {
+            Text(text = if (isRunning) "Exporting…" else "Run Data Export")
+        }
+
+        if (activeWork != null) {
+            val message = activeWork.progress.getString(PROGRESS_MESSAGE)
+                ?: if (activeWork.state == WorkInfo.State.ENQUEUED) {
+                    "Starting export…"
+                } else {
+                    "Exporting Health Connect data…"
+                }
+            val current = activeWork.progress.getInt(PROGRESS_CURRENT, 0)
+            val total = activeWork.progress.getInt(PROGRESS_TOTAL, 0)
+
+            if (total > 0) {
+                LinearProgressIndicator(
+                    progress = { (current.toFloat() / total.toFloat()).coerceIn(0f, 1f) },
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            } else {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+            }
+            Text(
+                text = message,
+                style = MaterialTheme.typography.bodySmall,
+            )
+        } else if (latestManualWork != null) {
+            val statusText = when (latestManualWork.state) {
+                WorkInfo.State.SUCCEEDED ->
+                    latestManualWork.outputData.getString(OUTPUT_MESSAGE) ?: "Last export succeeded"
+                WorkInfo.State.FAILED ->
+                    latestManualWork.outputData.getString(OUTPUT_MESSAGE) ?: "Last export failed"
+                else -> null
+            }
+            if (statusText != null) {
+                Text(
+                    text = statusText,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = if (latestManualWork.state == WorkInfo.State.FAILED) {
+                        MaterialTheme.colorScheme.error
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                )
+            }
+        }
     }
 }
 
